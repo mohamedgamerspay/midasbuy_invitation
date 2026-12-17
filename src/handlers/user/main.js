@@ -10,7 +10,6 @@ const {
   paymentMethodsMenu,
   adminUsersMenu,
   adminSettingsMenu,
-  adminAccountsMenu,
 } = require("../../utils/keyboards");
 const { getState, clearState, isAdmin } = require("../../bot/middleware");
 const logger = require("../../utils/logger");
@@ -399,14 +398,6 @@ function register(bot) {
             parse_mode: "HTML",
             ...adminUsersMenu(),
           },
-        );
-        return;
-      }
-      if (adminLabel === "Accounts") {
-        bot.sendMessage(
-          msg.chat.id,
-          "🔐 Accounts Management:",
-          adminAccountsMenu(),
         );
         return;
       }

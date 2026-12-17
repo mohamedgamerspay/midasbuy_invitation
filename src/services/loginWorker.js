@@ -32,12 +32,23 @@ const MIDAS_URL = "https://www.midasbuy.com/midasbuy/eg/usercenter";
 const LOGIN_CDP_PORT = Number(process.env.LOGIN_CDP_PORT || 9222) || 9222;
 
 /**
+ * Server-side login master switch. Default: OFF — MidasBuy logins are done
+ * only by the desktop Account Manager app (human captcha). The bot still
+ * accepts tokens written to the DB by the app (sessionTokenStore
+ * .syncMissingFromDb). Set LOGIN_WORKER_ENABLED=true to re-enable the
+ * legacy server login worker.
+ */
+const LOGIN_WORKER_ENABLED =
+  String(process.env.LOGIN_WORKER_ENABLED || "").toLowerCase() === "true";
+
+/**
  * Token-generator login worker.
  * Exactly one browser + one tab. Accounts login sequentially:
  * login → save session_token → clear cookies → next account.
  */
 class LoginWorker {
   constructor() {
+    this.enabled = LOGIN_WORKER_ENABLED;
     this.queue = [];
     this.activeLogins = 0;
     this.bot = null;
@@ -82,7 +93,9 @@ class LoginWorker {
   }
 
   setAcceptingLogins(value) {
-    this._acceptingLogins = Boolean(value);
+    // Hard clamp: while the master switch is off, nothing can re-enable
+    // server-side logins (init, refill, recovery, reload paths included).
+    this._acceptingLogins = LOGIN_WORKER_ENABLED && Boolean(value);
   }
 
   getTokenTarget() {
@@ -181,6 +194,10 @@ class LoginWorker {
    * Skips if JSON already has a token or account is already in the visit pool.
    */
   async enqueue(accountId, account, stateMachine, isRefill = false) {
+    if (!LOGIN_WORKER_ENABLED) {
+      // Logins happen only in the desktop app — never on the server.
+      return false;
+    }
     if (!this._acceptingLogins || this._forceClosing) {
       return false;
     }
@@ -297,6 +314,7 @@ class LoginWorker {
   }
 
   async processQueue() {
+    if (!LOGIN_WORKER_ENABLED) return;
     if (this._forceClosing || !this._acceptingLogins) return;
 
     // Re-entrancy guard: concurrent enqueue/finally must not race activeLogins

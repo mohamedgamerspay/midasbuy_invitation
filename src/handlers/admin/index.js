@@ -1,5 +1,4 @@
 const usersHandler = require("./users");
-const accountsHandler = require("./accounts");
 const broadcastHandler = require("./broadcast");
 const settingsHandler = require("./settings");
 const freeTrialHandler = require("./freeTrial");
@@ -13,7 +12,6 @@ const {
   adminMainMenu,
   adminStatisticsMenu,
   adminUsersMenu,
-  adminAccountsMenu,
   adminSettingsMenu,
   adminPaginatedUsersList,
   backButton,
@@ -135,7 +133,6 @@ async function register(bot) {
     const data = query.data || "";
     if (
       data !== "admin:users" &&
-      data !== "admin:accounts" &&
       data !== "admin:settings" &&
       data !== "admin:statistics"
     )
@@ -156,10 +153,6 @@ async function register(bot) {
           ...adminUsersMenu(),
         },
       );
-    } else if (data === "admin:accounts") {
-      await replaceQueryMessage(bot, query, "🔐 Accounts Management:", {
-        ...adminAccountsMenu(),
-      });
     } else if (data === "admin:settings") {
       await replaceQueryMessage(bot, query, "⚙️ Settings:", {
         ...adminSettingsMenu(),
@@ -180,7 +173,6 @@ async function register(bot) {
     if (
       data !== "back:main" &&
       data !== "back:users" &&
-      data !== "back:accounts" &&
       data !== "back:settings" &&
       data !== "back:stats_admin"
     )
@@ -205,10 +197,6 @@ async function register(bot) {
           ...adminUsersMenu(),
         },
       );
-    } else if (data === "back:accounts") {
-      await replaceQueryMessage(bot, query, "🔐 Accounts Management:", {
-        ...adminAccountsMenu(),
-      });
     } else if (data === "back:settings") {
       await replaceQueryMessage(bot, query, "⚙️ Settings:", {
         ...adminSettingsMenu(),
@@ -688,7 +676,6 @@ async function register(bot) {
 
   // ===== Register sub-handlers =====
   usersHandler.register(bot);
-  accountsHandler.register(bot);
   broadcastHandler.register(bot);
   settingsHandler.register(bot);
   freeTrialHandler.register(bot);

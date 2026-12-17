@@ -2282,14 +2282,16 @@ class BrowserPoolService {
     if (this._refillInProgress && !force) return;
     this._refillInProgress = true;
     try {
-      if (!loginWorker._acceptingLogins && !force) return;
-
-      // Pull any valid DB tokens that memory missed (external harvest / desync)
+      // Pull any valid DB tokens that memory missed FIRST — tokens written
+      // by the external desktop app must sync in even while server-side
+      // logins are disabled.
       try {
         await sessionTokenStore.syncMissingFromDb();
       } catch (e) {
         logger.warn("BROWSER_POOL", `token sync warn: ${e.message}`);
       }
+
+      if (!loginWorker._acceptingLogins && !force) return;
 
       const slots = loginWorker.queueSlotsAvailable();
       if (slots <= 0) return;
@@ -2595,12 +2597,17 @@ class BrowserPoolService {
       const result = await sessionTokenStore.purgeExpired();
       const purged = Number(result?.purged || 0);
 
-      loginWorker.setAcceptingLogins(true);
-      const slots =
-        loginWorker.queueSlotsAvailable() || LOGIN_BATCH_SIZE * 2;
-      const needToken = await this._collectMissingTokenLoginCandidates(slots);
-      if (needToken.length) {
-        await this._enqueueLoginBatch(needToken, true);
+      // Re-login only when the server login worker is enabled; otherwise
+      // accounts are logged in from the desktop app.
+      let needToken = [];
+      if (loginWorker.enabled) {
+        loginWorker.setAcceptingLogins(true);
+        const slots =
+          loginWorker.queueSlotsAvailable() || LOGIN_BATCH_SIZE * 2;
+        needToken = await this._collectMissingTokenLoginCandidates(slots);
+        if (needToken.length) {
+          await this._enqueueLoginBatch(needToken, true);
+        }
       }
 
       const stillMissing = await this._countAccountsNeedingLogin();
@@ -2613,7 +2620,9 @@ class BrowserPoolService {
         this._notifyAdminsBackground(
           `<b>Expired Token Revoke</b>\n\n` +
             `Cleared expired tokens: <b>${purged}</b>\n` +
-            `Queued for re-login: <b>${needToken.length}</b>\n` +
+            (loginWorker.enabled
+              ? `Queued for re-login: <b>${needToken.length}</b>\n`
+              : `Log in from the desktop Account Manager app.\n`) +
             `Still need login: <b>${stillMissing}</b>`,
         );
       }
@@ -2753,7 +2762,9 @@ class BrowserPoolService {
         `🛑 <b>Link Processing Service — DOWN</b>\n\n` +
         `❌ Reason: ${reason}\n\n` +
         `Visit service rejects new links until at least ${SLAVEHELP_BATCH_SIZE} API-eligible accounts exist.\n` +
-        `Login continues for active + recovery accounts.`,
+        (loginWorker.enabled
+          ? `Login continues for active + recovery accounts.`
+          : `Logins are done from the desktop Account Manager app.`),
       );
       logger.error("BROWSER_POOL", `Visit service down: ${reason}`);
 
@@ -2996,10 +3007,11 @@ class BrowserPoolService {
       stateCounts: {},
       visitDistribution,
       usageLimit: ACCOUNT_USAGE_LIMIT,
-      // Logins are disabled when MAX_CONCURRENT_LOGINS is 0 (tokens harvested
-      // outside the bot) — the status message reads this to avoid showing
-      // meaningless zeros as if the worker were broken.
-      loginWorkerEnabled: MAX_CONCURRENT_LOGINS > 0,
+      // Logins are disabled when the login worker master switch is off
+      // (LOGIN_WORKER_ENABLED) or MAX_CONCURRENT_LOGINS is 0 — tokens are
+      // harvested outside the bot; the status message reads this to avoid
+      // showing meaningless zeros as if the worker were broken.
+      loginWorkerEnabled: MAX_CONCURRENT_LOGINS > 0 && loginWorker.enabled,
       probeReady: probeBrowserService.isReady(),
       probeAccountId: probeBrowserService.getCurrentAccountId(),
     };

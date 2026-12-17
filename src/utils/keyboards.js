@@ -85,7 +85,7 @@ function getAdminReplyKeyboard(lang = "en", { autoUcCollect } = {}) {
     reply_markup: {
       keyboard: [
         [{ text: "📊 Statistics", "style": "primary" }],
-        [{ text: "👥 Users", "style": "primary" }, { text: "🔐 Accounts", "style": "primary" }],
+        [{ text: "👥 Users", "style": "primary" }],
         [{ text: "📥 Fetch Queue", "style": "primary" }, { text: "🆔 Get Link", "style": "primary" }],
         [{ text: "📋 Queue", "style": "primary" }, { text: "🎁 Free Trial", "style": "primary" }],
         [{ text: "📢 Broadcast", "style": "primary" }, { text: "🎮 GearUp", "style": "primary" }],
@@ -119,7 +119,6 @@ function adminMainMenu() {
         [{ text: "📊 Statistics", callback_data: "admin:statistics" }],
         [
           { text: "👥 Users", callback_data: "admin:users" },
-          { text: "🔐 Accounts", callback_data: "admin:accounts" },
         ],
         [
           { text: "📢 Broadcast", callback_data: "admin:broadcast" },
@@ -287,32 +286,6 @@ function adminViewUserPanel(userId) {
           { text: "✅ Unblock", callback_data: `users:unblock:${userId}` },
         ],
         [{ text: "⬅️ Back to Users", callback_data: "users:view_prompt_back" }],
-      ],
-    },
-  };
-}
-
-function adminAccountsMenu() {
-  return {
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: "➕ Add Account(s)", callback_data: "accounts:add_prompt" },
-          { text: "✏️ Edit Account", callback_data: "accounts:edit_prompt" },
-        ],
-        [
-          {
-            text: "❌ Delete Account",
-            callback_data: "accounts:delete_prompt",
-          },
-        ],
-        [{ text: "📋 All Accounts", callback_data: "accounts:list" }],
-        [
-          {
-            text: "⚠️ Need Review Accounts",
-            callback_data: "accounts:need_review",
-          },
-        ],
       ],
     },
   };
@@ -1160,7 +1133,6 @@ module.exports = {
   adminStatisticsMenu,
   adminUsersMenu,
   adminPaginatedUsersList,
-  adminAccountsMenu,
   adminSettingsMenu,
   adminPaymentSettingsMenu,
   adminPaymentMethodsMenu,

@@ -34,9 +34,35 @@ function formatTrialExpiry(raw) {
   return `${y}-${m}-${d} ${h}:${min}`;
 }
 
+// "Today" in the admin statistics follows the daily account reset, not the
+// UTC calendar day: the stats day starts at the most recent daily reset.
+// These two values MUST match DAILY_ACCOUNT_RESET_UTC_HOUR /
+// DAILY_ACCOUNT_RESET_UTC_MINUTE in services/browserPoolService.js.
+const STATS_DAY_RESET_UTC_HOUR = 16;
+const STATS_DAY_RESET_UTC_MINUTE = 0;
+
+function getStatsDayStartUtc(now = new Date()) {
+  const start = new Date(
+    Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate(),
+      STATS_DAY_RESET_UTC_HOUR,
+      STATS_DAY_RESET_UTC_MINUTE,
+      0,
+      0,
+    ),
+  );
+  if (now.getTime() < start.getTime()) {
+    start.setUTCDate(start.getUTCDate() - 1);
+  }
+  return start;
+}
+
 async function buildAdminStatisticsOverview() {
   try {
     const db = getDatabase();
+    const statsDayStart = getStatsDayStartUtc();
     const [
       linksToday,
       linksThisMonth,
@@ -50,7 +76,8 @@ async function buildAdminStatisticsOverview() {
       db.one(
         `SELECT COUNT(*) as cnt FROM link_queue
          WHERE status IN ('completed', 'partial')
-           AND COALESCE(completed_at, created_at) >= CAST(SYSUTCDATETIME() AS DATE)`,
+           AND COALESCE(completed_at, created_at) >= ?`,
+        [statsDayStart],
       ),
       db.one(
         `SELECT COUNT(*) as cnt FROM link_queue
@@ -126,4 +153,5 @@ async function buildAdminStatisticsOverview() {
 module.exports = {
   buildAdminStatisticsOverview,
   formatTrialExpiry,
+  getStatsDayStartUtc,
 };
