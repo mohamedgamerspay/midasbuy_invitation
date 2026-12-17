@@ -42,6 +42,9 @@ async function creditDeposit(depositId, {
   adminId = null,
   adminNote = null,
   txId = null,
+  // Payment references (e.g. Binance transactionId / orderId) that may only
+  // ever credit one deposit. Checked inside the same locked transaction.
+  uniqueTxRefs = null,
 } = {}) {
   const db = getDatabase();
   return db.transaction(async (tx) => {
@@ -55,6 +58,27 @@ async function creditDeposit(depositId, {
     }
     if (!["pending", "pending_review", "processing_confirm"].includes(deposit.status)) {
       return { alreadyCompleted: false, skipped: true, deposit };
+    }
+
+    const refs = Array.isArray(uniqueTxRefs)
+      ? [...new Set(uniqueTxRefs.map((r) => String(r ?? "").trim()).filter(Boolean))]
+      : [];
+    if (refs.length > 0) {
+      const placeholders = refs.map(() => "?").join(", ");
+      const duplicate = await tx.one(
+        `SELECT TOP 1 id FROM deposits
+         WHERE id <> ? AND status IN ('confirmed', 'paid') AND tx_id IN (${placeholders})`,
+        [deposit.id, ...refs],
+      );
+      if (duplicate) {
+        return {
+          alreadyCompleted: false,
+          skipped: true,
+          duplicateTx: true,
+          duplicateDepositId: duplicate.id,
+          deposit,
+        };
+      }
     }
 
     const user = await tx.one(

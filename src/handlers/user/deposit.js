@@ -6,7 +6,7 @@ const { t } = require("../../utils/i18n");
 const { getUserLanguage } = require("../../utils/i18n");
 const { paymentMethodsMenu } = require("../../utils/keyboards");
 const logger = require("../../utils/logger");
-const { generateMemo } = require("../../utils/memoGenerator");
+const { parseTxRefInput } = require("../../utils/binancePayMatch");
 const { notifyAdmins, parseAdminIds } = require("../../utils/notifyAdmins");
 const { replaceMessage } = require("../../utils/telegramMessages");
 const { isAdmin } = require("../../bot/middleware");
@@ -18,6 +18,11 @@ const {
 } = require("../../utils/operationLock");
 
 const WAITING_BINANCE_INTERNAL_AMOUNT = "WAITING_BINANCE_INTERNAL_AMOUNT";
+// Shared with binanceMonitor (it clears this state once the invoice is paid).
+const WAITING_BINANCE_TXID = "WAITING_BINANCE_TXID";
+const PAID_CHECK_COOLDOWN_MS = 10_000;
+const MAX_TXID_ATTEMPTS = 6;
+const lastPaidCheckAt = new Map();
 const WAITING_VODAFONE_AMOUNT = "WAITING_VODAFONE_AMOUNT";
 const WAITING_VODAFONE_PHONE = "WAITING_VODAFONE_PHONE";
 
@@ -145,6 +150,10 @@ async function handleTextMessage(bot, msg) {
         await processBinanceInternalAmount(bot, chatId, telegramId, user, text);
         break;
 
+      case WAITING_BINANCE_TXID:
+        await processBinanceTxRef(bot, chatId, telegramId, user, text, state);
+        break;
+
       case WAITING_VODAFONE_AMOUNT:
         await processVodafoneAmount(bot, chatId, telegramId, user, text, state);
         break;
@@ -215,7 +224,6 @@ async function processBinanceInternalAmountLocked(
       return;
     }
 
-    const memo = await generateMemo();
     const binanceId = await settingsService.getSetting("binance_id");
     if (!binanceId) {
       clearState(telegramId);
@@ -229,9 +237,9 @@ async function processBinanceInternalAmountLocked(
     const expiresAt = new Date(Date.now() + 20 * 60 * 1000).toISOString();
 
     const insertResult = await db.exec(
-      `INSERT INTO deposits (user_id, method, amount, memo, status, currency, expires_at)
-       VALUES (?, 'binance_internal', ?, ?, 'pending', 'usd', ?)`,
-      [user.id, amount, memo, expiresAt],
+      `INSERT INTO deposits (user_id, method, amount, status, currency, expires_at)
+       VALUES (?, 'binance_internal', ?, 'pending', 'usd', ?)`,
+      [user.id, amount, expiresAt],
     );
 
     const depositId = Number(insertResult.lastInsertRowid);
@@ -244,15 +252,21 @@ async function processBinanceInternalAmountLocked(
     const invoiceText = await t(telegramId, "deposit.binance_invoice_text", {
       amount: amount.toFixed(2),
       binanceId,
-      memo,
       expiry: expiryDisplay,
     });
 
+    const paidBtnText = await t(telegramId, "btn_binance_paid");
     const cancelBtnText = await t(telegramId, "btn_cancel");
     const invoiceMsg = await bot.sendMessage(chatId, invoiceText, {
       parse_mode: "HTML",
       reply_markup: {
         inline_keyboard: [
+          [
+            {
+              text: paidBtnText,
+              callback_data: `deposit:paid:${depositId}`,
+            },
+          ],
           [
             {
               text: cancelBtnText,
@@ -272,7 +286,7 @@ async function processBinanceInternalAmountLocked(
       `📥 <b>New Binance Invoice</b>\n\n` +
       `👤 User: @${user.username || telegramId} (ID: <code>${telegramId}</code>)\n` +
       `💰 Amount: <b>${amount} USDT</b>\n` +
-      `📎 Memo: <code>${memo}</code>\n` +
+      `📎 No memo — user confirms with "I paid" / transaction number\n` +
       `⏱ Expires: ${expiryDisplay}\n` +
       `🆔 Invoice ID: #${depositId}`;
 
@@ -490,6 +504,132 @@ async function processVodafonePhoneLocked(
   }
 }
 
+async function sendTxRefPrompt(bot, chatId, telegramId, depositId, reasonKey) {
+  setState(telegramId, WAITING_BINANCE_TXID, { depositId, attempts: 0 });
+  const promptMsg = await t(telegramId, reasonKey);
+  const cancelKb = await cancelInputKeyboard(telegramId);
+  await bot.sendMessage(chatId, promptMsg, { parse_mode: "HTML", ...cancelKb });
+}
+
+async function sendDepositNotice(bot, chatId, telegramId, key, vars = {}) {
+  const msg = await t(telegramId, key, vars);
+  await bot.sendMessage(chatId, msg, { parse_mode: "HTML" });
+}
+
+/** User pressed "✅ I paid" on a Binance invoice. */
+async function handleBinancePaid(bot, query) {
+  const telegramId = String(query.from.id);
+  const chatId = query.message.chat.id;
+  const depositId = parseInt(query.data.split(":")[2], 10);
+  if (!Number.isFinite(depositId)) return;
+
+  // Answer right away (the middleware auto-acks quickly otherwise).
+  const lastAt = lastPaidCheckAt.get(depositId) || 0;
+  if (Date.now() - lastAt < PAID_CHECK_COOLDOWN_MS) {
+    const waitMsg = await t(telegramId, "deposit.binance_wait_seconds");
+    bot.answerCallbackQuery(query.id, { text: waitMsg }).catch(() => {});
+    return;
+  }
+  lastPaidCheckAt.set(depositId, Date.now());
+  const checkingMsg = await t(telegramId, "deposit.binance_checking");
+  bot.answerCallbackQuery(query.id, { text: checkingMsg }).catch(() => {});
+
+  const user = await userService.getUserById(telegramId);
+  if (!user || user.approved !== 1) return;
+
+  let result;
+  try {
+    result = await withKeyLock(`deposit:verify:${depositId}`, () =>
+      binanceMonitor.checkPaidInvoice({ depositId, userId: user.id }),
+    );
+  } catch (error) {
+    if (isOperationInProgress(error)) return;
+    throw error;
+  }
+
+  switch (result.status) {
+    case "credited":
+    case "already":
+      // The invoice message itself now shows the success text.
+      return;
+    case "ask_ref":
+      return sendTxRefPrompt(
+        bot,
+        chatId,
+        telegramId,
+        depositId,
+        "deposit.binance_ask_txid",
+      );
+    case "api_error":
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_check_error");
+    default:
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_invoice_closed");
+  }
+}
+
+/** User sent the Binance transaction number while we wait for it. */
+async function processBinanceTxRef(bot, chatId, telegramId, user, text, state) {
+  const depositId = Number(state?.data?.depositId);
+  if (!Number.isFinite(depositId)) {
+    clearState(telegramId);
+    return;
+  }
+
+  const ref = parseTxRefInput(text);
+  if (!ref) {
+    return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_txid_invalid");
+  }
+
+  const attempts = Number(state.data.attempts || 0) + 1;
+  if (attempts > MAX_TXID_ATTEMPTS) {
+    clearState(telegramId);
+    return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_too_many_attempts");
+  }
+  setState(telegramId, WAITING_BINANCE_TXID, { ...state.data, attempts });
+
+  let result;
+  try {
+    result = await withKeyLock(`deposit:verify:${depositId}`, () =>
+      binanceMonitor.checkInvoiceByRef({ depositId, userId: user.id, ref }),
+    );
+  } catch (error) {
+    if (isOperationInProgress(error)) {
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_wait_seconds");
+    }
+    throw error;
+  }
+
+  const invoiceAmount = result.invoice ? String(result.invoice.amount) : "";
+  switch (result.status) {
+    case "credited":
+    case "already":
+      clearState(telegramId);
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.success", {
+        amount: invoiceAmount,
+      });
+    case "tx_not_found":
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_txid_not_found");
+    case "used":
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_txid_used");
+    case "wrong_amount":
+      clearState(telegramId);
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_txid_wrong_amount", {
+        txAmount: String(result.tx?.amount ?? ""),
+        amount: invoiceAmount,
+      });
+    case "wrong_currency":
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_txid_wrong_currency");
+    case "too_old":
+      clearState(telegramId);
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_txid_too_old");
+    case "api_error":
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_check_error");
+    default:
+      clearState(telegramId);
+      return sendDepositNotice(bot, chatId, telegramId, "deposit.binance_invoice_closed");
+  }
+}
+
 async function handleCancelInput(bot, query) {
   try {
     const telegramId = String(query.from.id);
@@ -597,10 +737,13 @@ async function handleCallbackQuery(bot, query) {
       await handleCancelInput(bot, query);
     } else if (data.startsWith("deposit:cancel:")) {
       await handleCancelInvoice(bot, query);
+    } else if (data.startsWith("deposit:paid:")) {
+      await handleBinancePaid(bot, query);
     }
 
     if (
       !data.startsWith("deposit:cancel:") &&
+      !data.startsWith("deposit:paid:") &&
       !data.startsWith("admin:cancel_deposit:") &&
       data !== "deposit:cancel_input"
     ) {
@@ -620,6 +763,7 @@ function register(bot) {
       data === "deposit:vodafone" ||
       data === "deposit:cancel_input" ||
       data.startsWith("deposit:cancel:") ||
+      data.startsWith("deposit:paid:") ||
       data.startsWith("admin:cancel_deposit:")
     ) {
       handleCallbackQuery(bot, query);
