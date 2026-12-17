@@ -44,6 +44,11 @@ const {
 const DAILY_ACCOUNT_RESET_UTC_HOUR = 16;
 const DAILY_ACCOUNT_RESET_UTC_MINUTE = 0;
 const DAILY_ACCOUNT_RESET_SETTING_KEY = "account_daily_reset_utc_date";
+// Fire the daily reset a little after the boundary so a timer that wakes a
+// few ms early can never land on "yesterday" and skip the day.
+const DAILY_ACCOUNT_RESET_GRACE_MS = 2000;
+// Safety net: how often the maintenance loop re-checks that today's reset ran.
+const DAILY_ACCOUNT_RESET_SAFETY_CHECK_MS = 5 * 60 * 1000;
 const MAX_VISIT_CHECK_RESCHEDULE = 30;
 
 /**
@@ -161,9 +166,17 @@ class BrowserPoolService {
         this.maintainPool().catch((e) =>
           logger.error("BROWSER_POOL", `maintain: ${e.message}`),
         );
+        this._dailyResetSafetyCheck().catch((e) =>
+          logger.error("BROWSER_POOL", `daily reset safety check: ${e.message}`),
+        );
       }, 60_000);
 
       await this._loadQueueFromDb();
+
+      // Catch up a daily reset that was missed while the bot was down or
+      // restarting around the reset time. Runs before the eligibility count
+      // so a missed reset can't make the pool look empty at startup.
+      await this._catchUpDailyAccountReset();
 
       const eligible = await this._countApiEligibleAccounts();
       const loginEligible = await this._countLoginEligibleAccounts();
@@ -2459,21 +2472,99 @@ class BrowserPoolService {
     ]);
   }
 
-  _scheduleDailyAccountReset() {
+  /**
+   * Absolute time (ms) of the next daily reset run, i.e. the next HH:MM UTC
+   * boundary plus a small grace so the run always sees the new day.
+   */
+  _getNextDailyResetTargetMs(now = new Date()) {
+    const next = this._getDailyResetUtcDate(now);
+    let target = next.getTime() + DAILY_ACCOUNT_RESET_GRACE_MS;
+    if (target <= now.getTime()) {
+      next.setUTCDate(next.getUTCDate() + 1);
+      target = next.getTime() + DAILY_ACCOUNT_RESET_GRACE_MS;
+    }
+    return target;
+  }
+
+  _scheduleDailyAccountReset(targetMs = null) {
     if (this.dailyResetTimer) clearTimeout(this.dailyResetTimer);
-    const delayMs = this._getNextDailyResetDelayMs();
-    logger.info(
-      "BROWSER_POOL",
-      `Next daily account reset in ${Math.round(delayMs / 1000)}s (${this._formatDailyResetUtc()})`,
-    );
+    const target = targetMs ?? this._getNextDailyResetTargetMs();
+    const delayMs = Math.max(0, target - Date.now());
+    if (targetMs == null) {
+      logger.info(
+        "BROWSER_POOL",
+        `Next daily account reset in ${Math.round(delayMs / 1000)}s (${this._formatDailyResetUtc()})`,
+      );
+    }
+    // setTimeout caps at ~24.8 days; our delay is always < 1 day + grace.
     this.dailyResetTimer = setTimeout(async () => {
       this.dailyResetTimer = null;
+      // Timers can wake a few ms early. Never run (or skip) before the
+      // target: wait out the remainder for the same target instead.
+      if (Date.now() < target) {
+        this._scheduleDailyAccountReset(target);
+        return;
+      }
       try {
         await this._runDueDailyAccountReset();
+      } catch (error) {
+        logger.error(
+          "BROWSER_POOL",
+          `Daily account reset failed: ${error.message}`,
+          error,
+        );
       } finally {
-        this._scheduleDailyAccountReset();
+        // Schedule from the target we just handled, not from "now", so a
+        // slow run can never push the next reset past a boundary.
+        this._scheduleDailyAccountReset(
+          this._getNextDailyResetTargetMs(new Date(target + 1)),
+        );
       }
     }, delayMs);
+  }
+
+  /** Startup catch-up: reset only the DB counters if a reset was missed. */
+  async _catchUpDailyAccountReset(now = new Date()) {
+    try {
+      const resetDate = await this._getDueDailyResetDate(now);
+      if (!resetDate) return;
+      logger.warn(
+        "BROWSER_POOL",
+        `Daily reset for ${resetDate} was missed — catching up at startup`,
+      );
+      await this._resetDailyAccountCounters(resetDate);
+    } catch (error) {
+      logger.error(
+        "BROWSER_POOL",
+        `Daily reset catch-up failed: ${error.message}`,
+        error,
+      );
+    }
+  }
+
+  /**
+   * Cheap periodic check (in-memory first) that today's reset happened.
+   * Covers clock jumps or a timer that got lost.
+   */
+  async _dailyResetSafetyCheck(now = new Date()) {
+    if (
+      this._lastDailyResetSafetyCheckAt &&
+      now.getTime() - this._lastDailyResetSafetyCheckAt <
+        DAILY_ACCOUNT_RESET_SAFETY_CHECK_MS
+    ) {
+      return;
+    }
+    this._lastDailyResetSafetyCheckAt = now.getTime();
+    const latest = this._getLatestDailyResetDate(now);
+    if (this._lastKnownDailyResetDate === latest) return;
+    if (this._recoveryCheckInProgress) return;
+    const resetDate = await this._getDueDailyResetDate(now);
+    if (!resetDate) return;
+    logger.warn(
+      "BROWSER_POOL",
+      `Daily reset for ${resetDate} not recorded — running it now (safety check)`,
+    );
+    await this.runRecoveryCheck(resetDate);
   }
 
   _scheduleExpiredTokenRevoke() {
@@ -2537,53 +2628,87 @@ class BrowserPoolService {
     }
   }
 
-  async _runDueDailyAccountReset(now = new Date()) {
+  /**
+   * Returns the reset date (YYYY-MM-DD, UTC) that is due but not recorded
+   * yet, or null when nothing is due.
+   */
+  async _getDueDailyResetDate(now = new Date()) {
     const lastResetDate = await this._getLastDailyAccountResetDate();
-    if (!this._hasDailyResetTimePassed(now) && !lastResetDate) return;
+    if (lastResetDate) this._lastKnownDailyResetDate = lastResetDate;
+    if (!this._hasDailyResetTimePassed(now) && !lastResetDate) return null;
 
     const resetDate = this._getLatestDailyResetDate(now);
-    if (lastResetDate === resetDate) return;
+    // Dates are YYYY-MM-DD so string compare is chronological. Only reset
+    // when the stored date is older than the latest boundary.
+    if (lastResetDate && lastResetDate >= resetDate) return null;
+    return resetDate;
+  }
+
+  async _runDueDailyAccountReset(now = new Date()) {
+    const resetDate = await this._getDueDailyResetDate(now);
+    if (!resetDate) {
+      logger.info(
+        "BROWSER_POOL",
+        `Daily reset already recorded for ${this._getLatestDailyResetDate(now)} — nothing to do`,
+      );
+      return;
+    }
     await this.runRecoveryCheck(resetDate);
+  }
+
+  /**
+   * Only the DB part of the daily reset: usage counters back to 0, store the
+   * reset date and tell admins. Returns how many accounts were reset.
+   */
+  async _resetDailyAccountCounters(resetDate) {
+    let resetCount = 0;
+    const db = getDatabase();
+    try {
+      const resetAccounts = await db.all(
+        "SELECT id, email FROM accounts WHERE status NOT IN ('need_review', 'visit_review') AND (status = 'recovery' OR usage_count > 0)",
+      );
+      resetCount = resetAccounts.length;
+      await db.exec(
+        "UPDATE accounts SET status = 'active', usage_count = 0, recovery_started_at = NULL, session_state = 'init' WHERE status NOT IN ('need_review', 'visit_review') AND (status = 'recovery' OR usage_count > 0)",
+      );
+      await db.exec("DELETE FROM account_usage").catch(() => { });
+      logger.info(
+        "BROWSER_POOL",
+        `Daily reset (${resetDate}): ${resetCount} accounts → active 0/${ACCOUNT_USAGE_LIMIT}`,
+      );
+      this._invalidateAccountStatsCache();
+    } catch (stepError) {
+      logger.error(
+        "BROWSER_POOL",
+        `Daily reset UPDATE failed: ${stepError.message}`,
+        stepError,
+      );
+    }
+
+    try {
+      await this._setLastDailyAccountResetDate(resetDate);
+      this._lastKnownDailyResetDate = resetDate;
+    } catch (error) {
+      logger.error(
+        "BROWSER_POOL",
+        `Could not store daily reset date ${resetDate}: ${error.message}`,
+      );
+    }
+
+    if (resetCount > 0) {
+      this._notifyAdminsBackground(
+        `<b>Daily Account Reset</b>\n\n` +
+        `Reset accounts to 0/${ACCOUNT_USAGE_LIMIT}: <b>${resetCount}</b>`,
+      );
+    }
+    return resetCount;
   }
 
   async runRecoveryCheck(resetDate = this._getUtcResetDate()) {
     if (this._recoveryCheckInProgress) return;
     this._recoveryCheckInProgress = true;
-    let resetCount = 0;
     try {
-      const db = getDatabase();
-      try {
-        const resetAccounts = await db.all(
-          "SELECT id, email FROM accounts WHERE status NOT IN ('need_review', 'visit_review') AND (status = 'recovery' OR usage_count > 0)",
-        );
-        resetCount = resetAccounts.length;
-        await db.exec(
-          "UPDATE accounts SET status = 'active', usage_count = 0, recovery_started_at = NULL, session_state = 'init' WHERE status NOT IN ('need_review', 'visit_review') AND (status = 'recovery' OR usage_count > 0)",
-        );
-        await db.exec("DELETE FROM account_usage").catch(() => { });
-        logger.info(
-          "BROWSER_POOL",
-          `Daily reset: ${resetCount} accounts → active 0/${ACCOUNT_USAGE_LIMIT}`,
-        );
-        this._invalidateAccountStatsCache();
-      } catch (stepError) {
-        logger.error(
-          "BROWSER_POOL",
-          `Daily reset UPDATE failed: ${stepError.message}`,
-          stepError,
-        );
-      }
-
-      try {
-        await this._setLastDailyAccountResetDate(resetDate);
-      } catch { }
-
-      if (resetCount > 0) {
-        this._notifyAdminsBackground(
-          `<b>Daily Account Reset</b>\n\n` +
-          `Reset accounts to 0/${ACCOUNT_USAGE_LIMIT}: <b>${resetCount}</b>`,
-        );
-      }
+      await this._resetDailyAccountCounters(resetDate);
 
       if (!this.isRunning && !this._manualStop) {
         await this.tryReEnable();
