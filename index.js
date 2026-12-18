@@ -71,8 +71,18 @@ async function main() {
     botRef = await initBot();
     logger.success("BOT", "Telegram bot initialized");
 
+    const oneTimeAnnouncements = require("./src/services/oneTimeAnnouncements");
+    await oneTimeAnnouncements.prepare();
+
     logger.info("BROWSER_POOL", "Initializing API visit engine...");
     await browserPoolService.init(botRef);
+
+    // One-time owner messages (each sent once ever, in the background).
+    oneTimeAnnouncements
+      .runPending(botRef, { poolRunning: browserPoolService.isRunning })
+      .catch((error) =>
+        logger.error("ANNOUNCE", `runPending failed: ${error.message}`),
+      );
 
     if (browserPoolService.isRunning) {
       const auth = typeof browserPoolService.isPoolReadyForProcessing === "function"
