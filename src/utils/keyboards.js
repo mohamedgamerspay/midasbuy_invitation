@@ -321,6 +321,12 @@ function adminSettingsMenu() {
             callback_data: "settings:set_contact_admin",
           },
         ],
+        [
+          {
+            text: "🚪 Entry Approval (ON / OFF)",
+            callback_data: "settings:entry_approval",
+          },
+        ],
       ],
     },
   };

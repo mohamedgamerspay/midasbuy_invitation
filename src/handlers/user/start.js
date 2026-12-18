@@ -15,6 +15,7 @@ const logger = require("../../utils/logger");
 const { replaceMessage } = require("../../utils/telegramMessages");
 const { clearTelegramUnreachable } = require("../../utils/telegramDelivery");
 const { sendCustomEmojiMessage } = require("../../utils/customEmoji");
+const entryApproval = require("../../services/entryApprovalService");
 const customEmojiCatalog = require("../../utils/customEmojis.json");
 
 const TELEGRAM_MESSAGE_LIMIT = 3500;
@@ -49,6 +50,7 @@ async function createPendingUserAfterLanguage(bot, query, lang) {
 
   let user = await userService.getUserById(telegramId);
   let referrerInfo = null;
+  let autoApproved = false;
 
   if (!user) {
     user = await userService.createUser(
@@ -81,8 +83,24 @@ async function createPendingUserAfterLanguage(bot, query, lang) {
       `New user created after language choice: ${telegramId} (${lang})`,
     );
 
+    // Entry approval OFF -> approve right away (same steps as the admin
+    // Approve button). Any error falls back to the normal pending flow.
+    if (!(await entryApproval.isEntryApprovalEnabled())) {
+      try {
+        user = await entryApproval.autoApproveNewUser(telegramId, bot);
+        autoApproved = true;
+      } catch (error) {
+        logger.error(
+          "USER_START",
+          `Auto-approve failed for ${telegramId}, left pending: ${error.message}`,
+        );
+      }
+    }
+
     let notificationText =
-      `✨ <b>New Application</b>\n` +
+      (autoApproved
+        ? `✨ <b>New User</b> (auto-approved — entry approval is OFF)\n`
+        : `✨ <b>New Application</b>\n`) +
       `👤 @${query.from.username || "N/A"} (<code>${telegramId}</code>)\n` +
       `🌐 Language: <b>${lang}</b>\n`;
     if (referrerInfo) {
@@ -93,11 +111,29 @@ async function createPendingUserAfterLanguage(bot, query, lang) {
     }
     notificationText += `🕦 ${new Date().toISOString()}`;
 
-    await notifyAdmins(bot, notificationText, {
-      reply_markup: applicationApprovalButtons(telegramId).reply_markup,
-    });
+    await notifyAdmins(
+      bot,
+      notificationText,
+      autoApproved
+        ? {}
+        : { reply_markup: applicationApprovalButtons(telegramId).reply_markup },
+    );
   } else if (user.language !== lang) {
     await userService.setLanguage(telegramId, lang);
+  }
+
+  if (autoApproved) {
+    const approvedMsg = await t(telegramId, "application_approved");
+    try {
+      await bot.deleteMessage(query.message.chat.id, query.message.message_id);
+    } catch {
+      /* language menu may already be gone */
+    }
+    await bot.sendMessage(query.message.chat.id, approvedMsg, {
+      parse_mode: "HTML",
+      ...userReplyKeyboardFor(user || { language: lang, auto_uc_collect: 0 }),
+    });
+    return;
   }
 
   const welcomeMsg = await t(telegramId, "start.welcome_new");

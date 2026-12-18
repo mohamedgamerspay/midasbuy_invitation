@@ -29,7 +29,71 @@ function replaceQueryMessage(bot, query, text, options = {}) {
   });
 }
 
+async function showEntryApproval(bot, query) {
+  const entryApproval = require("../../services/entryApprovalService");
+  const enabled = await entryApproval.isEntryApprovalEnabled();
+  const pending = await entryApproval.countPendingApplications();
+  const text =
+    `🚪 <b>Entry Approval</b>\n\n` +
+    `Status: <b>${enabled ? "ON ✅" : "OFF ⛔"}</b>\n\n` +
+    (enabled
+      ? `New users wait until an admin approves them.`
+      : `New users get in right away (auto-approved). You still get a notice for each one.`) +
+    (pending !== null ? `\n\n⏳ Pending applications: <b>${pending}</b>` : "") +
+    (!enabled && pending
+      ? `\nUsers who were already waiting are not changed. Approve them from Applications.`
+      : "");
+  await replaceQueryMessage(bot, query, text, {
+    parse_mode: "HTML",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          enabled
+            ? { text: "⛔ Turn OFF (auto-approve)", callback_data: "settings:entry_approval:off" }
+            : { text: "✅ Turn ON (admin approves)", callback_data: "settings:entry_approval:on" },
+        ],
+        [{ text: "⬅️ Back", callback_data: "back:settings" }],
+      ],
+    },
+  });
+}
+
 function register(bot) {
+  bot.on("callback_query", async (query) => {
+    const data = query.data || "";
+    if (
+      data !== "settings:entry_approval" &&
+      data !== "settings:entry_approval:on" &&
+      data !== "settings:entry_approval:off"
+    )
+      return;
+
+    if (!isAdmin(query.from.id)) {
+      return bot.answerCallbackQuery(query.id, "🛑 Access denied", true);
+    }
+
+    try {
+      if (data !== "settings:entry_approval") {
+        const entryApproval = require("../../services/entryApprovalService");
+        const turnOn = data.endsWith(":on");
+        await entryApproval.setEntryApprovalEnabled(turnOn);
+        logger.info(
+          "ADMIN_SETTINGS",
+          `Entry approval turned ${turnOn ? "ON" : "OFF"} by ${query.from.id}`,
+        );
+        bot
+          .answerCallbackQuery(query.id, {
+            text: turnOn ? "Entry approval ON" : "Entry approval OFF",
+          })
+          .catch(() => {});
+      }
+      await showEntryApproval(bot, query);
+    } catch (error) {
+      logger.error("ADMIN_SETTINGS", `Entry approval error: ${error.message}`);
+      bot.answerCallbackQuery(query.id, "Error updating entry approval", true).catch(() => {});
+    }
+  });
+
   bot.on("callback_query", async (query) => {
     if (query.data !== "settings:payment") return;
 
