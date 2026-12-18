@@ -1,6 +1,7 @@
 const { getDatabase } = require("../database/db");
 const logger = require("../utils/logger");
 const { notifyAdmins } = require("../utils/notifyAdmins");
+const settingsService = require("./settingsService");
 const { t, tLang } = require("../utils/i18n");
 const { replaceMessage, runInBackground } = require("../utils/telegramMessages");
 const {
@@ -47,6 +48,11 @@ const DAILY_ACCOUNT_RESET_SETTING_KEY = "account_daily_reset_utc_date";
 // Fire the daily reset a little after the boundary so a timer that wakes a
 // few ms early can never land on "yesterday" and skip the day.
 const DAILY_ACCOUNT_RESET_GRACE_MS = 2000;
+// Remembers (across restarts) that users were told the bot is down, so the
+// "bot is working again" message still goes out after a restart, and the
+// outage message is not sent a second time.
+const USER_OUTAGE_NOTICE_SETTING_KEY = "user_outage_notice_sent";
+
 // Safety net: how often the maintenance loop re-checks that today's reset ran.
 const DAILY_ACCOUNT_RESET_SAFETY_CHECK_MS = 5 * 60 * 1000;
 const MAX_VISIT_CHECK_RESCHEDULE = 30;
@@ -134,6 +140,7 @@ class BrowserPoolService {
   async init(bot) {
     this.bot = bot;
     try {
+      await this._loadUserOutageNoticeFlag();
       await this._ensureBindColumns();
       await sessionTokenStore.init();
 
@@ -199,6 +206,9 @@ class BrowserPoolService {
         if (this.linkQueue.length > 0) {
           this._scheduleVisitCheck(1000);
         }
+        // Users were told the bot is down before this restart: tell them it
+        // works again (only if that outage notice was really sent).
+        this._broadcastUserBackOnlineInBackground();
       } else if (eligible < SLAVEHELP_BATCH_SIZE) {
         await this.handleServiceDown(
           `Insufficient eligible API accounts (${eligible}/${SLAVEHELP_BATCH_SIZE})`,
@@ -2422,9 +2432,54 @@ class BrowserPoolService {
     return sent;
   }
 
+  async _loadUserOutageNoticeFlag() {
+    try {
+      const value = await settingsService.getSetting(
+        USER_OUTAGE_NOTICE_SETTING_KEY,
+      );
+      this._userOutageBroadcastSent = String(value ?? "") === "1";
+      if (this._userOutageBroadcastSent) {
+        logger.info(
+          "BROWSER_POOL",
+          "Users were told the bot is down before restart; back-online message pending",
+        );
+      }
+    } catch (error) {
+      logger.warn(
+        "BROWSER_POOL",
+        `Could not load outage notice flag: ${error.message}`,
+      );
+    }
+  }
+
+  async _saveUserOutageNoticeFlag(sent) {
+    try {
+      await settingsService.setSetting(
+        USER_OUTAGE_NOTICE_SETTING_KEY,
+        sent ? "1" : "0",
+      );
+    } catch (error) {
+      logger.warn(
+        "BROWSER_POOL",
+        `Could not save outage notice flag: ${error.message}`,
+      );
+    }
+  }
+
+  _broadcastUserBackOnlineInBackground() {
+    if (!this._userOutageBroadcastSent) return;
+    this._broadcastUserBackOnline().catch((error) =>
+      logger.warn(
+        "BROWSER_POOL",
+        `Back-online broadcast failed: ${error.message}`,
+      ),
+    );
+  }
+
   async _broadcastUserOutageUntil() {
     if (this._userOutageBroadcastSent) return;
     this._userOutageBroadcastSent = true;
+    await this._saveUserOutageNoticeFlag(true);
     const vars = this._formatOutageUntilVars();
     const sent = await this._broadcastToReachableApproved((user) =>
       tLang(user.language || "en", "pool.outage_until", vars),
@@ -2437,14 +2492,13 @@ class BrowserPoolService {
 
   async _broadcastUserBackOnline() {
     if (!this._userOutageBroadcastSent) return;
-    try {
-      const sent = await this._broadcastToReachableApproved((user) =>
-        tLang(user.language || "en", "pool.back_online"),
-      );
-      logger.info("BROWSER_POOL", `Back-online broadcast sent to ${sent} user(s)`);
-    } finally {
-      this._userOutageBroadcastSent = false;
-    }
+    // Clear first so two callers (startup + restore) can't both send it.
+    this._userOutageBroadcastSent = false;
+    await this._saveUserOutageNoticeFlag(false);
+    const sent = await this._broadcastToReachableApproved((user) =>
+      tLang(user.language || "en", "pool.back_online"),
+    );
+    logger.info("BROWSER_POOL", `Back-online broadcast sent to ${sent} user(s)`);
   }
 
   async _getLastDailyAccountResetDate() {
@@ -3082,6 +3136,7 @@ class BrowserPoolService {
       this.isRunning = true;
       this.isStopped = false;
       if (this.linkQueue.length > 0) this._scheduleVisitCheck(1000);
+      this._broadcastUserBackOnlineInBackground();
       return {
         success: true,
         accountsEnqueued: needToken.length,

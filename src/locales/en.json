@@ -196,7 +196,7 @@
   "pool.service_down": "⚙️ <b>Service Temporarily Unavailable</b>\n\nWe're sorry — the link processing service is currently down due to a shortage of accounts.\nYour queued link has been cancelled and your link credit has been refunded.\n\nWe will notify you as soon as the service is back online. Thank you for your patience.",
   "pool.service_down_submit": "⚙️ <b>Service Temporarily Unavailable</b>\n\nWe're sorry, the link processing service is currently down due to insufficient accounts.\nPlease try again later — we will restore the service as soon as possible.",
   "pool.outage_until": "🕦 Bot will be back online in {hours} hours and {minutes} minutes (around {time} Cairo time).",
-  "pool.back_online": "✅ The visit service is back online. You can send your links again.",
+  "pool.back_online": "✅ The bot is working again. You can send your links now.",
   "rate_limit.slow_down": "🕦 Slow down a bit — too many requests. Please wait a few seconds.",
   "link.cancel_btn": "❌ Cancel",
   "link.already_in_queue": "🕦 This link is already in the queue or being processed. Please wait for it to finish.",
