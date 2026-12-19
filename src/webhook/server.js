@@ -101,7 +101,15 @@ function parseVodafoneSMS(text, receiverPhone = null) {
 
 function createWebhookServer(port = 3000) {
   const app = express();
-  app.use(express.json({ charset: "utf-8" }));
+  app.use(
+    express.json({
+      charset: "utf-8",
+      // Keep the raw body so signed requests (MO bot API) can be checked.
+      verify: (req, res, buf) => {
+        req.rawBody = buf;
+      },
+    }),
+  );
   app.use(express.text({ charset: "utf-8" }));
   app.use(express.urlencoded({ charset: "utf-8" }));
 
@@ -165,6 +173,9 @@ function createWebhookServer(port = 3000) {
       res.status(500).json({ error: "Internal server error" });
     }
   });
+
+  // Shared GearUp stock for the MO bot (off until a key is set).
+  require("../services/moBotGearupApi").register(app);
 
   app.get("/health", (req, res) => {
     res.status(200).json({ status: "ok" });

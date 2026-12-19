@@ -327,6 +327,12 @@ function adminSettingsMenu() {
             callback_data: "settings:entry_approval",
           },
         ],
+        [
+          {
+            text: "🔗 MO Bot link (shared GearUp codes)",
+            callback_data: "settings:mo_link",
+          },
+        ],
       ],
     },
   };
