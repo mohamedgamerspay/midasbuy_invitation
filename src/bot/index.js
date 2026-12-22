@@ -311,6 +311,9 @@ async function initBot() {
     registerPollingRecovery(bot);
     registerGracefulShutdown(bot);
     registerHardBlockGuard(bot);
+    // Ignore commands meant for another bot in groups ("/start@OtherBot").
+    const { installCommandAddressGuard } = require("../utils/commandAddressGuard");
+    installCommandAddressGuard(bot);
     logger.info("BOT", "Bot instance created (polling mode)");
 
     footer();
