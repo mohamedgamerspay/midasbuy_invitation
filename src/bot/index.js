@@ -304,6 +304,9 @@ async function initBot() {
     });
     const { installCustomEmoji } = require("../utils/customEmoji");
     installCustomEmoji(bot);
+    // Menu / admin control panel buttons only in the private chat, never in groups.
+    const { installGroupKeyboardGuard } = require("../utils/groupKeyboardGuard");
+    installGroupKeyboardGuard(bot);
     startPollingWatchdog(bot);
     registerPollingRecovery(bot);
     registerGracefulShutdown(bot);
