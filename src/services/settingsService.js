@@ -1,6 +1,19 @@
 const { getDatabase } = require("../database/db");
 const logger = require("../utils/logger");
 
+// The owner asked (2026-12-25) for the "55 Links" package (no free links)
+// to be the first package in every list, for users and in the admin panel.
+// Order only: no package data is changed.
+const FIRST_PACKAGE = { links_count: 55, free_links: 0 };
+
+function pinFirstPackage(packages) {
+  const list = Array.isArray(packages) ? packages : [];
+  const isFirst = (p) =>
+    Number(p.links_count) === FIRST_PACKAGE.links_count &&
+    Number(p.free_links || 0) === FIRST_PACKAGE.free_links;
+  return [...list.filter(isFirst), ...list.filter((p) => !isFirst(p))];
+}
+
 class SettingsService {
   async getSetting(key) {
     try {
@@ -90,7 +103,7 @@ class SettingsService {
       const packages = await db.all(
         "SELECT * FROM packages WHERE active = 1 AND (package_type IS NULL OR package_type = 'links') ORDER BY links_count ASC",
       );
-      return packages;
+      return pinFirstPackage(packages);
     } catch (error) {
       logger.error("SettingsService", `getPackages error: ${error.message}`);
       throw error;
